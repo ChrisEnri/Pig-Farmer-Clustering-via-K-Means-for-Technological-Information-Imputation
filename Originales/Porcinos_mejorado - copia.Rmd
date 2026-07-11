@@ -1,0 +1,385 @@
+---
+title: "Porcinos mejorado"
+author: "Christian Amaro INEGI"
+date: "2026-05-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r }
+set.seed(140526) 
+library(dplyr)
+library(tidyverse)
+library(caTools)
+library(KMEANS.KNN)
+library(cluster)
+library(ggplot2)
+library(esquisse)
+library(readxl)
+library(factoextra)
+library(plotly)
+library(modeest)
+
+
+
+
+
+datos <- read_xlsx("ESP_EXIST_TEC_CECA_FJIR_140526.xlsx", 1)
+
+datos <- datos[-1,]
+
+
+## se crean columnas de sumas totales de respuestas de SI y NO
+
+datos <- datos %>% 
+  mutate(TOTAL_SI = rowSums(across(c(CP141_01,
+CP141_10,
+CP141_02,
+CP141_03,
+CP141_28,
+CP141_29,
+CP141_04,
+CP141_30,
+CP141_05,
+CP141_09,
+CP141_31,
+CP141_32,
+CP141_081,
+CP141_082,
+CP141_083,
+CP141_99)) == 1))
+
+
+
+datos <- datos %>% 
+  mutate(TOTAL_NO = rowSums(across(c(CP141_01,
+CP141_10,
+CP141_02,
+CP141_03,
+CP141_28,
+CP141_29,
+CP141_04,
+CP141_30,
+CP141_05,
+CP141_09,
+CP141_31,
+CP141_32,
+CP141_081,
+CP141_082,
+CP141_083,
+CP141_99)) == 2))
+
+# Se determina cuál es el predominante SI o NO, esto después no se va a utilizar
+
+#Aquí se imputaron los NA con 0 para no perder información
+
+
+variables <- c("CP112", "CP121_01", "CP121_02", "CP121_05", "CP121_06", "CP121_07")
+
+
+for (i in variables) {
+  
+  datos[[i]] <- ifelse(is.na(datos[[i]]), 0, datos[[i]])
+  
+}
+
+
+# Se hace un cálculo porcentual de cuantos SI tiene cada UP del total
+# Esta variable reflejará el nivel de tecnología usada en las unidades de producción con porcinos, la idea es detectar agrupaciones de las observaciones con el objetivo de comprobar que los cluster tienen un comportamiento relacionado a exitencias y tecnificación, se hicieron modelos lineales anteriormente descartando un comportamiento lineal, sin embargo la tecnificación es variada, por lo que se asume mediante experiencia empírica que habrá grupos con mayores existencias y cierto grado de tecnificación. Adicionalmente, se detectaron atípicos en esta basde de datos, es decir, unidades de producción que no corresponden a este comportamiento, detectando pocas existencias y mucha tecnificación y viceversa, esto considerando errores de captura en la información. Por lo que el objetivo será encontrar si hay un comportamiento agrupado que compruebe esto, y si es así, poder encontrar donantes para imputar información a estos datos atípicos. 
+
+
+
+datos <- datos %>% mutate(DIST_SI = TOTAL_SI/ (TOTAL_SI + TOTAL_NO))
+```
+
+# Selección de número de clusters
+El gráfico de la silueta muestra un número óptimo de clusters de 2, por lo que este número es el que seleccionaremos para nuestro agrupamiento de datos. 
+El gráfico del codo muestra una reducción significativa de las distancias en dos clusters, a partir de aquí sigue en reducción sin embargo con menor impacto si comparamos con 2 clusters. 
+Adicional a los criterios cuantitativos calculados, dos grupos presentan una interpretación práctica: productores con menores existencias y menor intensidad tecnológica, y productores con mayores existencias y mayor intensidad tecnológica.
+
+```{r }
+#########################################################################################
+#########################################################################################
+#########################################################################################
+
+## Selección de variables y tratamiento
+
+df_clust <- datos %>% select(ID_ENA2025_CUEST_UP, CP112, DIST_SI)
+
+
+df_clust <- df_clust %>% mutate(CP112 = as.numeric(scale(log1p(as.numeric(CP112)))), DIST_SI = as.numeric(scale(DIST_SI)))
+
+
+### Método de detección de clusters
+
+
+fviz_nbclust(x = df_clust[,2:3], method = "silhouette", FUNcluster = kmeans)
+fviz_nbclust(x = df_clust[,2:3], method = "wss", FUNcluster = kmeans)
+
+optimal_n_clusters <- 2
+
+```
+
+
+```{r }
+#########################################################################################
+#########################################################################################
+#########################################################################################
+
+set.seed(140526) 
+
+
+kmeans_clustered <- kmeans(x = df_clust[,2:3], centers = optimal_n_clusters, iter.max = 20, nstart = 20)
+
+clusters <- kmeans_clustered$cluster
+
+datos <- datos %>% mutate(CLUSTERS_KMEANS = clusters)
+
+atipicos <- read_xlsx("ATIPICOS_EXISTENCIAS_TECNOLOGIA_ENA2025_CECA_FJIR_JUSTIFICADOS_190526.xlsx", "ATIPICOS_PORCINOS")
+
+
+datos <- datos %>% left_join(y = atipicos %>% select(ID_ENA2025_CUEST_UP, JUSTIFICACION), by = "ID_ENA2025_CUEST_UP")
+
+
+
+
+datos <- datos %>% mutate(TIPO_JUSTIF = case_when(JUSTIFICACION == "JUSTIFICADO - Crianza inicial con baja tecnología" | JUSTIFICACION ==  "JUSTIFICADO - Engorda requiere tecnología media o alta" | JUSTIFICACION ==  "JUSTIFICADO - Reproducción tecnificada"  ~ "JUSTIFICADO",
+                                                    is.na(JUSTIFICACION) ~ "NO DETECTADO COMO ATÍPICO", TRUE ~ "NO JUSTIFICADO" ))
+
+
+
+#########################################################################################
+#########################################################################################
+#########################################################################################
+
+#########################################################################################
+#########################################################################################
+#########################################################################################
+
+
+
+
+
+#resumen <- datos %>% group_by(TIPO_JUSTIF, CLUSTERS_KMEANS) %>% summarise(n = n(), media_CB112 = mean(CB112), .groups = "drop")
+resumen_kmeans <- datos %>%
+  group_by(CLUSTERS_KMEANS, TIPO_JUSTIF) %>% 
+  summarise(
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112  = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE),
+    .groups = "drop"
+  )
+print(resumen_kmeans)
+
+
+#########################################################################################
+#########################################################################################
+#########################################################################################
+#########################################################################################
+#########################################################################################
+#########################################################################################
+
+
+
+
+
+cluster_1 <- datos %>% filter(CLUSTERS_KMEANS == 1, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+
+cluster_2 <- datos %>% filter(CLUSTERS_KMEANS == 2, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+
+resumen_C1 <- cluster_1 %>%
+  summarise(
+    # Proporciones de valores iguales a 1
+    across(
+      c(CP141_01, CP141_10,
+  CP141_02, CP141_03, CP141_28, CP141_29, CP141_04, CP141_30,
+  CP141_05, CP141_09, CP141_31, CP141_32,
+  CP141_081, CP141_082, CP141_083, CP141_99),
+      ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_1),
+      .names = "{.col}"
+    ),
+
+    # Estadísticos de CP112
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112 = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112 = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+resumen_C2 <- cluster_2 %>%
+  summarise(
+    across(
+      c(CP141_01, CP141_10,
+        CP141_02, CP141_03, CP141_28, CP141_29, CP141_04, CP141_30,
+        CP141_05, CP141_09, CP141_31, CP141_32,
+        CP141_081, CP141_082, CP141_083, CP141_99),
+      ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_2),
+      .names = "{.col}"
+    ),
+
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112   = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112  = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+
+
+RESUMEN_PORCINOS <- rbind(resumen_C1, resumen_C2)
+
+#write.xlsx(x = rbind(resumen_C1, resumen_C2), file = "RESUMEN_CLUSTERS_POR.xlsx")
+
+
+```
+
+
+
+
+```{r warning=FALSE}
+
+# Se sacan deciles por cada cluster
+datos <- datos %>%
+  group_by(CLUSTERS_KMEANS) %>%
+  mutate(
+    decil_CP112 = cut(
+      CP112,
+      breaks = unique(quantile(CP112, probs = seq(0, 1, 0.1))),
+      include.lowest = TRUE,
+      labels = paste0("D", 1:(length(unique(quantile(CP112, probs = seq(0, 1, 0.1)))) - 1)),
+      right = FALSE
+    )
+  ) %>%
+  ungroup()
+
+
+# extraemos los deciles que tienen atípicos y los que no tienen atípicos los eliminamos, creando un vector solo con los deciles que usaremos, estos deciles contienen datos atípicos
+
+deciles <- datos %>%
+  filter(TIPO_JUSTIF == "NO JUSTIFICADO") %>%
+  distinct(decil_CP112) %>%
+  pull(decil_CP112) %>%
+  as.character()
+
+resumen <- data.frame()  # inicializa vacío, creamos un data frame en el cuál se añadirá la información de cada muestra
+
+vars <- c("CP141_01", "CP141_10", "CP141_02", "CP141_03", "CP141_28", 
+          "CP141_29", "CP141_04", "CP141_30", "CP141_05", "CP141_09", 
+          "CP141_31", "CP141_32", "CP141_081", "CP141_082", 
+          "CP141_083", "CP141_99")
+
+# Recorre todas las combinaciones de deciles y clusters
+for (j in deciles) {
+  for (cl in unique(datos$CLUSTERS_KMEANS)) {
+    
+    # Filtra por decil y cluster
+    datos_m <- datos %>% 
+      filter(decil_CP112 == j,
+             CLUSTERS_KMEANS == cl,
+             TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+    
+    # Si hay datos, toma muestras
+    if (nrow(datos_m) > 0) {
+      for (i in c(10, 20, 30)) {
+        
+        muestra <- datos_m[sample(nrow(datos_m), size = i, replace = FALSE), ]
+        # Toma la muestra y aplíca un summarise en el que se obtiene la mediana de cada variable para obtener los datos de la imputación
+        datos_m_1 <- muestra %>% 
+          summarise(across(all_of(vars), ~ mfv(.x), .names = "{.col}"),
+                    n = n(),
+                    decil_corr = j,
+                    cluster_corr = cl) %>% 
+          as.data.frame()
+        # Se agrega la información de cada muestra
+        resumen <- rbind(resumen, datos_m_1)
+      }
+    }
+  }
+}
+
+
+```
+
+
+```{r}
+resumen <- resumen %>% group_by(decil_corr, cluster_corr) %>% distinct(decil_corr, .keep_all = T) %>% summarise(across(all_of(vars), ~ mfv(.x), .names = "{.col}")) ## Se calcula la moda de todas las muestras obtenidas  para obtener el representativo por decil y cluster
+
+# Esta parte es para tomar los valores del resumen e imputar los atípicos por cada decil y cluster
+valores_por_decil_C1 <- resumen %>% filter(cluster_corr == 1) %>% 
+  split(.$decil_corr) %>% 
+  lapply(function(df) as.numeric(df[1, vars]))
+
+datos <- datos %>%
+  rowwise() %>%   # fuerza evaluación fila a fila
+  mutate(across(all_of(vars), ~ case_when(
+    TIPO_JUSTIF == "NO JUSTIFICADO" &
+      CLUSTERS_KMEANS == 1 &
+      decil_CP112 %in% names(valores_por_decil_C1) ~ 
+        valores_por_decil_C1[[decil_CP112]][match(cur_column(), vars)],
+    TRUE ~ .x
+  ))) %>%
+  ungroup()
+
+
+################
+
+
+# Esta parte es para tomar los valores del resumen e imputar los atípicos por cada decil y cluster
+valores_por_decil_C2 <- resumen %>% filter(cluster_corr == 2) %>% 
+  split(.$decil_corr) %>% 
+  lapply(function(df) as.numeric(df[1, vars]))
+
+datos <- datos %>%
+  rowwise() %>%   # fuerza evaluación fila a fila
+  mutate(across(all_of(vars), ~ case_when(
+    TIPO_JUSTIF == "NO JUSTIFICADO" &
+      CLUSTERS_KMEANS == 2 &
+      decil_CP112 %in% names(valores_por_decil_C2) ~ 
+        valores_por_decil_C2[[decil_CP112]][match(cur_column(), vars)],
+    TRUE ~ .x
+  ))) %>%
+  ungroup()
+
+#################
+
+
+valores_por_decil_C2 <- resumen %>%
+  filter(cluster_corr == 2) %>%
+  split(.$decil_corr) %>%
+  lapply(function(df) as.numeric(df[1, vars]))
+
+# Asignación condicional corregida
+datos <- datos %>%
+  rowwise() %>%
+  mutate(across(all_of(vars), ~ case_when(
+    TIPO_JUSTIF == "NO JUSTIFICADO" &
+      CLUSTERS_KMEANS == 2 &
+      decil_CP112 %in% names(valores_por_decil_C2) ~ 
+        valores_por_decil_C2[[decil_CP112]][match(cur_column(), vars)],
+    TRUE ~ .x
+  ))) %>%
+  ungroup()
+
+
+
+```
+
+
+

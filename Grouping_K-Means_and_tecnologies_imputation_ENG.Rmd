@@ -1,0 +1,450 @@
+---
+title: "Pig Farmer Clustering via K-Means for Technological Information Imputation"
+author: "Christian Amaro"
+date: "2026-05-25"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction
+
+
+This dataset contains inventory information collected through agricultural surveys, where each observation records livestock inventories in variables such as CP112, CP121_01, CP121_02, CP121_05, CP121_06, CP121_07, and CP121_08. Additionally, the dataset includes variables representing different levels of technological adoption within each production unit, namely CP141_01, CP141_10, CP141_02, CP141_03, CP141_28, CP141_29, CP141_04, CP141_30, CP141_05, CP141_09, CP141_31, CP141_32, CP141_081, CP141_082, CP141_083, and CP141_99. These variables are binary indicators, taking values of 1 when a specific technology is adopted and 0 otherwise.
+
+The primary objective of this analysis is to identify natural groupings of production units and evaluate whether the resulting clusters exhibit distinct patterns associated with livestock inventories and the degree of technological adoption. Previous linear modeling analyses indicated that the relationship between these variables cannot be adequately explained through a strictly linear model. Nevertheless, empirical evidence suggests that production units with larger inventories tend to exhibit higher levels of technological adoption, motivating the application of an unsupervised learning approach.
+
+Furthermore, the dataset contains observations with potentially inconsistent combinations of inventory size and technological adoption, such as production units with very small inventories but high technological intensity, or conversely, large inventories with very low levels of technology. These observations are considered potential data capture errors. Consequently, this analysis seeks to determine whether clustering techniques reveal meaningful production profiles and, if so, to use observations belonging to the same cluster as donor units for the imputation of technological variables in atypical records.
+
+## Data load and processing
+The required libraries were loaded, and a random seed was established to ensure the reproducibility of the clustering results.
+
+Subsequently, the INVENTORY.xlsx dataset was imported, and the initial rows containing non-analytical information were removed.
+
+To characterize the technological profile of each production unit, two auxiliary variables were created. The first variable (TOTAL_SI) counts the number of affirmative responses to technology-related questions, while the second (TOTAL_NO) counts the number of negative responses.
+
+Regarding inventory variables, all missing values (NA) were replaced with zeros. Within the context of this survey, missing values do not represent recording errors but rather indicate the absence of livestock inventory; therefore, they are treated as structural zeros.
+
+Finally, an additional variable (DIST_SI) was computed to quantify the technological intensity of each production unit. This variable represents the proportion of affirmative responses relative to the total number of technology-related responses and is defined as:
+
+$$
+DIST_{SI}=\frac{TOTAL_{SI}}{TOTAL_{SI}+TOTAL_{NO}}
+$$
+
+
+```{r message=FALSE, warning=FALSE}
+set.seed(140526) 
+library(tidyverse)
+library(caTools)
+library(KMEANS.KNN)
+library(cluster)
+library(ggplot2)
+library(esquisse)
+library(readxl)
+library(factoextra)
+library(plotly)
+library(modeest)
+
+
+
+
+
+datos <- read_xlsx("INVENTORY.xlsx", 1)
+
+datos <- datos[-1,]
+
+
+## se crean columnas de sumas totales de respuestas de SI y NO
+
+datos <- datos %>% 
+  mutate(TOTAL_SI = rowSums(across(c(CP141_01,
+CP141_10,
+CP141_02,
+CP141_03,
+CP141_28,
+CP141_29,
+CP141_04,
+CP141_30,
+CP141_05,
+CP141_09,
+CP141_31,
+CP141_32,
+CP141_081,
+CP141_082,
+CP141_083,
+CP141_99)) == 1, na.rm = T))
+
+
+
+datos <- datos %>% 
+  mutate(TOTAL_NO = rowSums(across(c(CP141_01,
+CP141_10,
+CP141_02,
+CP141_03,
+CP141_28,
+CP141_29,
+CP141_04,
+CP141_30,
+CP141_05,
+CP141_09,
+CP141_31,
+CP141_32,
+CP141_081,
+CP141_082,
+CP141_083,
+CP141_99)) == 2, na.rm = T))
+
+# Se determina cuál es el predominante SI o NO, esto después no se va a utilizar
+
+#Aquí se imputaron los NA con 0 para no perder información
+
+
+variables <- c("CP112", "CP121_01", "CP121_02", "CP121_05", "CP121_06", "CP121_07")
+
+
+for (i in variables) {
+  
+  datos[[i]] <- ifelse(is.na(datos[[i]]), 0, datos[[i]])
+  
+}
+
+
+
+
+datos <- datos %>% mutate(DIST_SI = TOTAL_SI/ (TOTAL_SI + TOTAL_NO))
+```
+
+## Selection of the Optimal Number of Clusters
+
+To determine the optimal number of clusters, the variables CP112 (stocks) and DIST_SI (technological intensity index) were selected, as they represent two fundamental dimensions for characterizing production units: the size of the swine inventory and the level of technological adoption.
+
+As a preprocessing step, the variable CP112 was transformed using a logarithmic function to reduce the skewness of its distribution and diminish the influence of observations with extreme values. The applied transformation was:
+
+$$CP112_{\mathrm{log}}=\log\left(CP112+1\right)$$
+
+Subsequently, both the transformed CP112 variable and DIST_SI were standardized using the Z-score transformation, aiming to eliminate the effect of different measurement scales and ensure that both variables contributed with equal importance during the calculation of the distances used by the K-Means algorithm.
+
+Standardization was performed using the following expression:
+
+$$Z=\frac{x-\mu}{\sigma}$$where:$x$ represents the observed value.$\mu$ corresponds to the mean of the variable.$\sigma$ represents the standard deviation.
+
+Once the variables were prepared, the optimal number of clusters was determined using two complementary criteria widely employed in cluster analysis.
+
+The first criterion corresponds to the Silhouette Index (Silhouette Method), which simultaneously evaluates the internal cohesion of each group and the separation between neighboring groups. For each observation, the silhouette coefficient is defined as:
+
+$$s(i)=\frac{b(i)-a(i)}{\max\left\{a(i),\,b(i)\right\}}$$
+
+where:
+
+$a(i)$ is the average distance between observation 
+
+$i$ and the other observations belonging to the same cluster.
+
+$b(i)$ corresponds to the lowest average distance between observation 
+
+$i$ and the observations of the nearest neighboring cluster.The silhouette coefficient takes values in the interval $[-1,1]$, where values close to 1 indicate a proper assignment of observations to their corresponding group, while values close to 0 reflect a poorly defined separation between groups.As a complementary criterion, the Elbow Method (Within Cluster Sum of Squares, WSS) was used, which quantifies the variability within each cluster through the sum of squared Euclidean distances between each observation and the centroid of its group:
+
+$$\mathrm{WSS}=\sum_{k=1}^{K}\sum_{i=1}^{n_k}\left\lVert \mathbf{x}_i-\boldsymbol{\mu}_k\right\rVert^2$$
+
+where:
+
+$K$ represents the number of clusters.
+
+$n_k$ corresponds to the number of observations belonging to cluster
+
+$k$.$\mathbf{x}_i$ represents the feature vector of observation
+
+$i$.$\boldsymbol{\mu}_k$ corresponds to the centroid of cluster $k$.
+
+The silhouette index plot showed that the highest average coefficient is obtained when $K=2$, indicating that this partition provides the best combination of internal cohesion and separation between groups. Consistently, the elbow plot showed a considerable reduction in the WSS value when moving from one to two clusters. Beyond this point, the decrease continues gradually, albeit with marginal gains, suggesting that increasing the number of groups adds complexity to the model without generating a substantial improvement in clustering quality.
+
+In addition to the quantitative criteria, the two-cluster solution offers a practical interpretation consistent with the structure of the data, allowing a distinction between production units with lower stocks and lower technological intensity from those with higher stocks and a higher level of technological adoption. This segmentation is appropriate for the subsequent stages of the analysis, particularly for identifying homogeneous groups and selecting donor units during the missing data imputation process.
+
+```{r warning=FALSE}
+
+df_clust <- datos %>% select(ID_ENA2025_CUEST_UP, CP112, DIST_SI)
+
+
+df_clust <- df_clust %>% mutate(CP112 = as.numeric(scale(log1p(as.numeric(CP112)))), DIST_SI = as.numeric(scale(DIST_SI)))
+
+
+### Método de detección de clusters
+
+
+fviz_nbclust(x = df_clust[,2:3], method = "silhouette", FUNcluster = kmeans)
+fviz_nbclust(x = df_clust[,2:3], method = "wss", FUNcluster = kmeans)
+
+optimal_n_clusters <- 2
+
+```
+
+## Cluster Characterization
+
+Once the optimal number of groups was determined, the K-Means algorithm was implemented using $K=2$, fixing a random seed to guarantee the reproducibility of the results. The algorithm was executed with multiple random initializations (nstart = 20) with the purpose of reducing the probability of converging toward local minima and obtaining a more stable partition of the data.
+
+As a result of the clustering process, each production unit was assigned a label corresponding to the cluster to which it belongs. This classification was incorporated into the database through the variable CLUSTERS_KMEANS, allowing the use of group membership in subsequent stages of the analysis.
+
+Subsequently, the obtained information was integrated with the database of previously detected outliers. For each production unit, the classification derived from the technical review process was incorporated, which distinguishes between justified, unjustified, and non-outlier records.
+
+This integration allows for analyzing the composition of each cluster considering the presence of outliers, as well as evaluating whether the groups identified by the algorithm contain records whose behavior can be attributed to real production conditions or if, on the contrary, they correspond to potential inconsistencies in the collected information.
+
+With the objective of characterizing each of the obtained groups, various descriptive measures were calculated for the variable CP112, including the frequency of observations, arithmetic mean, median, mode, minimum value, first quartile, second quartile, third quartile, and maximum value. These measures allow describing the distribution of the number of stocks within each cluster and comparing the existing differences between both groups.
+
+The arithmetic mean was calculated using:
+
+$$\bar{x}=\frac{1}{n}\sum_{i=1}^{n}x_i$$
+
+The median corresponds to the 50th percentile of the distribution:
+
+$$Q_2=\operatorname{Mediana}(X)$$
+
+While the quartiles were defined as:
+
+$$Q_1=P_{25}, \qquad Q_2=P_{50}, \qquad Q_3=P_{75}$$
+
+where $P_p$ represents the percentile corresponding to the percentage $p$ of the distribution.
+
+With the purpose of obtaining a representative characterization of the normal behavior of each group, a second analysis was performed considering only the production units that were not detected as outliers. The exclusion of these records allows reducing the bias that extreme values could introduce to the descriptive measures and facilitates the identification of the typical profile of producers belonging to each cluster.Additionally, for each group, the proportion of producers using each of the technologies recorded in the variables CP141 was estimated. This proportion was calculated as:
+
+$$\hat{p}=\frac{\sum_{i=1}^{n}I(x_i=1)}{n}$$
+
+where $I(x_i=1)$ is an indicator function that takes the value of one when the production unit uses the corresponding technology and zero otherwise.These proportions allow describing the level of technological adoption characteristic of each cluster, facilitating the comparison between groups and providing a substantive interpretation of the segmentation obtained through the K-Means algorithm.Finally, the descriptive statistics and technological adoption proportions were consolidated into a single summary table, which constitutes the basis for interpreting the structural differences between the identified groups and supports the subsequent stages of the process for selecting donor units for missing data imputation.
+
+```{r warning=FALSE}
+
+
+set.seed(140526) 
+
+
+## Detectamos clusters y añadimos la información en una columna llamada CLUSTER_KMEANS de la base datos
+kmeans_clustered <- kmeans(x = df_clust[,2:3], centers = optimal_n_clusters, iter.max = 20, nstart = 20)
+
+clusters <- kmeans_clustered$cluster
+
+datos <- datos %>% mutate(CLUSTERS_KMEANS = clusters)
+
+
+# Cargamos los atípicos detectados anteriormente
+atipicos <- read_xlsx("OUTLIERS.xlsx", 1)
+
+# Hacemos join, pegamos la justificación que se obtuvo anteriormente en los atípicos
+# Esta justificación se hizo para determinar si el atípico está justificado, no está justificado o requiere revisión
+datos <- datos %>%
+  left_join(
+    atipicos %>% select(ID_ENA2025_CUEST_UP, JUSTIFICACION),
+    by = "ID_ENA2025_CUEST_UP"
+  )
+
+# Con un mutate, organizamos la información para detectar los que están justificados y los que no, en este caso nuestra información de interés son los que no están justificados
+
+
+datos <- datos %>% mutate(TIPO_JUSTIF = case_when(JUSTIFICACION == "JUSTIFICADO - Crianza inicial con baja tecnología" | JUSTIFICACION ==  "JUSTIFICADO - Engorda requiere tecnología media o alta" | JUSTIFICACION ==  "JUSTIFICADO - Reproducción tecnificada"  ~ "JUSTIFICADO",
+                                                    is.na(JUSTIFICACION) ~ "NO DETECTADO COMO ATÍPICO", TRUE ~ "NO JUSTIFICADO" ))
+
+
+# Hacemos un resumen de los clusters
+
+
+resumen_kmeans <- datos %>%
+  group_by(CLUSTERS_KMEANS, TIPO_JUSTIF) %>% 
+  summarise(
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112  = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE),
+    .groups = "drop"
+  )
+print(resumen_kmeans)
+
+
+# Hacemos un resumen de cada cluster solo considerando los no atípicos, esto para saber el comportamiento sin el sesgo de atipicidad
+
+
+cluster_1 <- datos %>% filter(CLUSTERS_KMEANS == 1, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+
+cluster_2 <- datos %>% filter(CLUSTERS_KMEANS == 2, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+
+resumen_C1 <- cluster_1 %>%
+  summarise(
+    # Proporciones de valores iguales a 1
+    across(
+      c(CP141_01, CP141_10,
+  CP141_02, CP141_03, CP141_28, CP141_29, CP141_04, CP141_30,
+  CP141_05, CP141_09, CP141_31, CP141_32,
+  CP141_081, CP141_082, CP141_083, CP141_99),
+      ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_1),
+      .names = "{.col}"
+    ),
+
+    # Estadísticos de CP112
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112 = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112 = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+resumen_C2 <- cluster_2 %>%
+  summarise(
+    across(
+      c(CP141_01, CP141_10,
+        CP141_02, CP141_03, CP141_28, CP141_29, CP141_04, CP141_30,
+        CP141_05, CP141_09, CP141_31, CP141_32,
+        CP141_081, CP141_082, CP141_083, CP141_99),
+      ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_2),
+      .names = "{.col}"
+    ),
+
+    FRECUENCIA = n(),
+    MEDIA_CP112   = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112 = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112   = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112  = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112  = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+
+
+RESUMEN_PORCINOS <- rbind(resumen_C1, resumen_C2)
+
+
+```
+
+
+## Selection of Donor Units and Imputation of Technological Variables
+
+With the objective of preserving the heterogeneity of the population, the selection of donor units was carried out within homogeneous subpopulations defined by the cluster obtained through the K-Means algorithm and by the deciles of the variable CP112 (stocks). To do this, each cluster was subdivided into ten groups using the percentiles of the stock distribution, where the decil $D_j$ is defined as:
+
+$$D_j=P_{10j}, \qquad j=1,2,\ldots,9$$
+
+Once the strata were defined, only the units classified as  "NO DETECTADO COMO ATIPICO ("NOT DETECTED AS OUTLIER") were considered to form the donor population. For each combination of cluster and decile, the mode of the technological variables (CP141) was estimated, using this statistic as a representative pattern of each subpopulation. The mode is defined as:
+
+$$\operatorname{Mo}(X)=\arg\max_{x}\,f(x)$$
+
+where $f(x)$ represents the observed frequency of value $x$. 
+
+Subsequently, the imputation was performed through matching, using the cluster and the decile of CP112 as keys. Units classified as "SIN JUSTIFICAR" ("UNJUSTIFIED") replaced their technological values with the mode corresponding to their stratum, while the "JUSTIFICADO" ("JUSTIFIED") and "NOT DETECTED AS OUTLIER" records retained their original information.
+
+This procedure allows imputing values using producers with similar characteristics in terms of inventory size and technological intensity, favoring the internal consistency of the imputed information.
+
+```{r warning=FALSE}
+
+# Se sacan deciles por cada cluster
+datos <- datos %>%
+  group_by(CLUSTERS_KMEANS) %>%
+  mutate(
+    decil_CP112 = cut(
+      CP112,
+      breaks = unique(quantile(CP112, probs = seq(0, 1, 0.1))),
+      include.lowest = TRUE,
+      labels = paste0("D", 1:(length(unique(quantile(CP112, probs = seq(0, 1, 0.1)))) - 1)),
+      right = FALSE
+    )
+  ) %>%
+  ungroup()
+
+
+
+vars_tec <- c("CP141_01", "CP141_10", "CP141_02", "CP141_03", "CP141_28", 
+          "CP141_29", "CP141_04", "CP141_30", "CP141_05", "CP141_09", 
+          "CP141_31", "CP141_32", "CP141_081", "CP141_082", 
+          "CP141_083", "CP141_99")
+
+# calculo poblacional de donantes
+#  calculamos la moda real de la subpoblación
+donantes <- datos %>%
+  filter(TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO") %>%
+  group_by(CLUSTERS_KMEANS, decil_CP112) %>%
+  summarise(
+    across(all_of(vars_tec), ~ mfv(.x, na_rm = TRUE)[1]), 
+    .groups = "drop"
+  )
+
+# Imputación 
+# Cruzamos la tabla base con la tabla de donantes mediante las claves (Clúster y Decil)
+datos_imputados <- datos %>%
+  left_join(donantes, by = c("CLUSTERS_KMEANS", "decil_CP112"), suffix = c("", "_donante")) %>%
+  mutate(
+    # Para cada variable tecnológica, si es NO JUSTIFICADO, toma el valor del donante. Si no, conserva el suyo.
+    across(all_of(vars_tec), ~ case_when(
+      TIPO_JUSTIF == "NO JUSTIFICADO" ~ get(paste0(cur_column(), "_donante")),
+      TRUE ~ .x
+    ))
+  ) %>%
+  # Limpiamos las columnas auxiliares del join
+  select(-ends_with("_donante"))
+
+# Actualizamos nuestro dataframe principal
+datos <- datos_imputados
+
+```
+
+
+## Extraction of Profiles by Cluster
+
+With the purpose of characterizing the profile of the producers belonging to each group, a descriptive summary was generated using only the units classified as "NOT DETECTED AS OUTLIER", preventing the presence of outliers from introducing biases into the description of the clusters.For each group, descriptive measures of the variable CP112 (stocks) were calculated, including frequency, mean, median, mode, minimum and maximum values, as well as the quartiles of the distribution. The arithmetic mean was estimated using:
+
+$$\bar{x}=\frac{1}{n}\sum_{i=1}^{n}x_i$$
+
+Likewise, for each technological variable (CP141), the proportion of producers who reported using the corresponding technology was calculated using the expression:
+
+$$\hat{p}=\frac{\sum_{i=1}^{n}I(x_i=1)}{n}$$
+
+where $I(x_i=1)$ is an indicator function that takes the value of one when the production unit uses the technology and zero otherwise.Finally, the descriptive statistics and technological adoption proportions were consolidated into a summary table for each cluster, allowing the identification of the characteristic productive and technological profile of each group and facilitating their comparison.
+
+
+```{r warning=FALSE}
+
+# Extracción de perfiles 
+cluster_1 <- datos %>% filter(CLUSTERS_KMEANS == 1, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+cluster_2 <- datos %>% filter(CLUSTERS_KMEANS == 2, TIPO_JUSTIF == "NO DETECTADO COMO ATÍPICO")
+
+resumen_C1 <- cluster_1 %>%
+  summarise(
+    across(all_of(vars_tec), ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_1), .names = "{.col}"),
+    FRECUENCIA = n(),
+    MEDIA_CP112    = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112  = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112     = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112   = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112   = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+resumen_C2 <- cluster_2 %>%
+  summarise(
+    across(all_of(vars_tec), ~ sum(. == 1, na.rm = TRUE) / nrow(cluster_2), .names = "{.col}"),
+    FRECUENCIA = n(),
+    MEDIA_CP112    = mean(as.numeric(CP112), na.rm = TRUE),
+    MEDIANA_CP112  = median(as.numeric(CP112), na.rm = TRUE),
+    MODA_CP112     = mfv(as.numeric(CP112), na.rm = TRUE)[1],
+    MINIMO_CP112   = min(as.numeric(CP112), na.rm = TRUE),
+    MAXIMO_CP112   = max(as.numeric(CP112), na.rm = TRUE),
+    Q1 = quantile(as.numeric(CP112), 0.25, na.rm = TRUE),
+    Q2 = quantile(as.numeric(CP112), 0.50, na.rm = TRUE),
+    Q3 = quantile(as.numeric(CP112), 0.75, na.rm = TRUE)
+  )
+
+RESUMEN_PORCINOS <- rbind(resumen_C1, resumen_C2)
+print(RESUMEN_PORCINOS)
+# write.xlsx(RESUMEN_PORCINOS, file = "RESUMEN_CLUSTERS_POR.xlsx")
+```
+
+## Conclusion
+The obtained results show that both clusters present distinct profiles in both stock size and the level of technological adoption. This characterization confirms that the segmentation generated by the K-Means algorithm identifies groups with different productive behaviors, providing evidence that the clustering captures structural differences within the population. Consequently, the obtained profiles support the use of clusters as a criterion for selecting donor units during the imputation process, favoring the assignment of values consistent with the specific characteristics of each producer segment.
+
